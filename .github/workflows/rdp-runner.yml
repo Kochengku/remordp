@@ -12,6 +12,21 @@ on:
       job:
         description: "ID job render (untuk action=render)"
         required: false
+      name:
+        description: "Nama instance"
+        required: false
+      preset:
+        description: "starter | pro | max"
+        required: false
+      node_version:
+        description: "Versi Node.js LTS"
+        required: false
+      auto_recovery:
+        description: "true | false"
+        required: false
+      max_retries:
+        description: "Jumlah percobaan ulang otomatis"
+        required: false
       composition:
         description: "Nama composition Remotion"
         required: false
@@ -48,7 +63,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: ${{ inputs.node_version || '20' }}
 
       - name: Install render tooling
         shell: pwsh
