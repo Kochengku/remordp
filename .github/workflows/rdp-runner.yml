@@ -1,0 +1,133 @@
+name: rdp-runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "start | restart | redeploy | render | stop"
+        required: true
+      instance:
+        description: "Kode instance (rdp_xxxxxx)"
+        required: true
+      job:
+        description: "ID job render (untuk action=render)"
+        required: false
+      composition:
+        description: "Nama composition Remotion"
+        required: false
+      codec:
+        description: "h264 | h265 | vp8 | prores"
+        required: false
+      fps:
+        description: "Frame per second"
+        required: false
+      width:
+        description: "Lebar video"
+        required: false
+      height:
+        description: "Tinggi video"
+        required: false
+      duration_frames:
+        description: "Jumlah frame"
+        required: false
+
+concurrency:
+  group: rdp-${{ inputs.instance }}
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    if: inputs.action != 'stop'
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      CONTROL_PLANE: ${{ secrets.CONTROL_PLANE_URL }}
+      RDP_API_KEY: ${{ secrets.RDP_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install render tooling
+        shell: pwsh
+        run: |
+          npm install -g remotion@^4
+          choco install ffmpeg -y --no-progress
+
+      - name: Join Tailscale tailnet
+        uses: tailscale/github-action@v2
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          tags: tag:ci
+          ping: ${{ secrets.TAILSCALE_TARGET }}
+
+      - name: Report tailnet identity to control plane
+        shell: pwsh
+        run: |
+          $ip = (tailscale ip -4 | Select-Object -First 1).Trim()
+          $body = @{
+            instance_code = "${{ inputs.instance }}"
+            tailscale_ip = $ip
+            hostname      = $env:COMPUTERNAME.ToLower()
+          } | ConvertTo-Json
+          Invoke-RestMethod -Method Post -Uri "$env:CONTROL_PLANE/api/runner/heartbeat" `
+            -Headers @{ Authorization = "Bearer $env:RDP_API_KEY" } `
+            -ContentType "application/json" -Body $body
+
+      - name: Render Remotion composition
+        if: inputs.action == 'render'
+        shell: pwsh
+        run: |
+          $headers = @{ Authorization = "Bearer $env:RDP_API_KEY" }
+          $job = "${{ inputs.job }}"
+          $manifest = (Invoke-RestMethod -Uri "$env:CONTROL_PLANE/api/render/$job/manifest" -Headers $headers).data
+
+          New-Item -ItemType Directory -Force -Path work | Out-Null
+          if ($manifest.project_url) {
+            Invoke-WebRequest -Uri $manifest.project_url -OutFile work/project.zip
+            Expand-Archive -Path work/project.zip -DestinationPath work/project -Force
+          }
+
+          $outFile = Join-Path (Get-Location).Path "work\output.mp4"
+          $root = Join-Path (Get-Location).Path "work\project"
+          if (-not (Test-Path (Join-Path $root "package.json"))) {
+            $inner = Get-ChildItem -Path $root -Directory | Select-Object -First 1
+            if ($inner) { $root = $inner.FullName }
+          }
+
+          Push-Location $root
+          npm install
+          $frames = [int]$manifest.duration_frames - 1
+          npx remotion render $manifest.entry_point $manifest.composition $outFile `
+            --codec=$($manifest.codec) --fps=$($manifest.fps) `
+            --width=$($manifest.width) --height=$($manifest.height) `
+            --frames=0-$frames --overwrite
+          $renderExit = $LASTEXITCODE
+          Pop-Location
+          if ($renderExit -ne 0) { throw "Remotion render gagal (exit $renderExit)." }
+
+          $progress = @{ progress = 100; status = "running"; log = "Render selesai, mengunggah output." } | ConvertTo-Json
+          Invoke-RestMethod -Method Post -Uri "$env:CONTROL_PLANE/api/render/$job/progress" `
+            -Headers $headers -ContentType "application/json" -Body $progress
+
+          curl.exe -s -X POST "$env:CONTROL_PLANE/api/render/$job/complete" `
+            -H "Authorization: Bearer $env:RDP_API_KEY" `
+            -F "status=succeeded" `
+            -F "file=@work/output.mp4"
+
+      - name: Report render failure
+        if: failure() && inputs.action == 'render'
+        shell: pwsh
+        run: |
+          $job = "${{ inputs.job }}"
+          curl.exe -s -X POST "$env:CONTROL_PLANE/api/render/$job/complete" `
+            -H "Authorization: Bearer $env:RDP_API_KEY" `
+            -F "status=failed" `
+            -F "error_message=Runner gagal sebelum output selesai. Buka log job di GitHub Actions untuk detail."
+
+      - name: Session ended
+        if: always()
+        shell: pwsh
+        run: Write-Host "Runner berhenti. Project dan output sudah disalin ke storage persisten lewat control plane."
